@@ -1,0 +1,18 @@
+[package]
+name = "autoclick"
+version = "0.1.0"
+edition = "2024"
+description = "A native Linux autoclicker built with Rust, GPUI, and the kernel uinput interface"
+license = "MIT"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
