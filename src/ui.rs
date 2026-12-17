@@ -3,9 +3,10 @@ use crate::config::{AppConfig, MouseButton};
 use crate::control::ControlCommand;
 use crate::input::mouse::ScreenLayout;
 use gpui::{
-    App, BoxShadow, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton as GpuiMouseButton,
-    MouseDownEvent, Pixels, Point, SharedString, Window, WindowBounds, WindowOptions, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
+    App, BoxShadow, Context, Decorations, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString,
+    Window, WindowBounds, WindowOptions, div, linear_color_stop, linear_gradient, point,
+    prelude::*, px, rgb, rgba,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -392,6 +393,8 @@ impl AutoClickApp {
         let display_id = display.id();
         let bounds = display.bounds();
         let app_entity = cx.entity().downgrade();
+        let start_x = self.config.target_x;
+        let start_y = self.config.target_y;
 
         let options = WindowOptions {
             // Fullscreen gives us a surface that covers the display, so click coordinates
@@ -406,14 +409,13 @@ impl AutoClickApp {
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
+            window_decorations: Some(gpui::WindowDecorations::Client),
             ..Default::default()
         };
 
         cx.open_window(options, move |window, cx| {
-            let view = cx.new(|cx| PickerOverlay {
-                display_origin: bounds.origin,
-                app: app_entity.clone(),
-                focus_handle: cx.focus_handle(),
+            let view = cx.new(|cx| {
+                PickerOverlay::new(cx, bounds.origin, start_x, start_y, app_entity.clone())
             });
             let fh = view.read(cx).focus_handle.clone();
             window.focus(&fh, cx);
@@ -422,7 +424,7 @@ impl AutoClickApp {
         .detach_and_log_err(cx);
 
         self.message =
-            "Pick mode: click anywhere on the overlay to set target. Press Esc to cancel."
+            "Pick mode: drag the assistive ball; coordinates update live. Release to place target, Enter/Confirm to lock."
                 .to_string();
         cx.notify();
     }
@@ -435,7 +437,7 @@ impl Focusable for AutoClickApp {
 }
 
 impl Render for AutoClickApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_status();
 
         let status_color = match &self.status.state {
@@ -478,7 +480,67 @@ impl Render for AutoClickApp {
             .map(|t| t > std::time::Instant::now())
             .unwrap_or(false);
 
-        div()
+        let is_client = matches!(window.window_decorations(), Decorations::Client { .. });
+        let titlebar = if is_client {
+            Some(
+                div()
+                    .id("window-titlebar")
+                    .h(px(40.))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(14.))
+                    .rounded(px(14.))
+                    .bg(rgba(0xffffff0f))
+                    .border_1()
+                    .border_color(rgba(0xffffff20))
+                    .on_mouse_down(GpuiMouseButton::Left, |_, window, _| {
+                        window.start_window_move()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().size(px(8.)).rounded_full().bg(rgba(0xffffff55)))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0xd3d7dd))
+                                    .child("Rusty Autoclicker"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(window_control_button(
+                                "—",
+                                rgba(0xffffff10),
+                                rgb(0xe6e8ec),
+                                |window| window.minimize_window(),
+                            ))
+                            .child(window_control_button(
+                                "□",
+                                rgba(0xffffff10),
+                                rgb(0xe6e8ec),
+                                |window| window.zoom_window(),
+                            ))
+                            .child(window_control_button(
+                                "×",
+                                rgba(0xd96b5f33),
+                                rgb(0xffd7d2),
+                                |window| window.remove_window(),
+                            )),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        let content = div()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key(event, window, cx);
@@ -503,11 +565,12 @@ impl Render for AutoClickApp {
                 div()
                     .relative()
                     .size_full()
-                    .p(px(22.))
+                    .p(px(18.))
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(12.))
                     .when(flash, |d| d.bg(rgba(0xffffff08)))
+                    .children(titlebar)
                     .child(
                 glass_panel(GlassLevel::Hero)
                     .p(px(18.))
@@ -627,7 +690,28 @@ impl Render for AutoClickApp {
                         "Wayland note: this uses a virtual uinput absolute pointer. Coordinates are mapped to desktop layout bounds reported by GPUI (origin + size). On fractional scaling/multi-monitor setups, use Pick/Test and adjust if needed."
                     ))
             ))
-            )
+            );
+
+        // Add a resize affordance for client-side decorations / fallback.
+        content.child(
+            div()
+                .absolute()
+                .right(px(2.))
+                .bottom(px(2.))
+                .size(px(18.))
+                .cursor_pointer()
+                .on_mouse_down(GpuiMouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(gpui::ResizeEdge::BottomRight);
+                })
+                .child(
+                    div()
+                        .size_full()
+                        .text_size(px(10.))
+                        .text_color(rgba(0xffffff55))
+                        .child("◢"),
+                ),
+        )
     }
 }
 
@@ -911,7 +995,10 @@ fn small_step_button(
         .text_color(rgb(0xd7dbe0))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(0xffffff1e)).border_color(rgba(0xffffff40)))
-        .on_mouse_down(GpuiMouseButton::Left, on_click)
+        .on_mouse_down(GpuiMouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            on_click(event, window, cx);
+        })
         .child(label.to_string())
 }
 
@@ -933,7 +1020,38 @@ fn action_button(
         .text_size(px(12.))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(0xffffff20)).border_color(rgba(0xffffff42)))
-        .on_mouse_down(GpuiMouseButton::Left, on_click)
+        .on_mouse_down(GpuiMouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            on_click(event, window, cx);
+        })
+        .child(label.to_string())
+}
+
+fn window_control_button(
+    label: &str,
+    bg: gpui::Rgba,
+    fg: gpui::Rgba,
+    action: impl Fn(&mut Window) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("winctl-{label}")))
+        .w(px(30.))
+        .h(px(24.))
+        .rounded(px(8.))
+        .bg(bg)
+        .border_1()
+        .border_color(rgba(0xffffff22))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.))
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(0xffffff24)).border_color(rgba(0xffffff44)))
+        .on_mouse_down(GpuiMouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            action(window);
+        })
         .child(label.to_string())
 }
 
@@ -971,7 +1089,10 @@ fn action_button_primary(
         .cursor_pointer()
         .when(enabled, |d| {
             d.hover(|s| s.bg(rgba(0xffffff38)).border_color(rgba(0xffffff78)))
-                .on_mouse_down(GpuiMouseButton::Left, on_click)
+                .on_mouse_down(GpuiMouseButton::Left, move |event, window, cx| {
+                    cx.stop_propagation();
+                    on_click(event, window, cx);
+                })
         })
         .child(label.to_string())
 }
@@ -1004,7 +1125,10 @@ fn toggle_chip(
         .text_size(px(12.))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(0xffffff20)).border_color(rgba(0xffffff40)))
-        .on_mouse_down(GpuiMouseButton::Left, on_click)
+        .on_mouse_down(GpuiMouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            on_click(event, window, cx);
+        })
         .child(format!("{}: {}", label, if on { "On" } else { "Off" }))
 }
 
@@ -1039,7 +1163,10 @@ fn button_choice(
         .text_size(px(12.))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(0xffffff1d)).border_color(rgba(0xffffff3a)))
-        .on_mouse_down(GpuiMouseButton::Left, on_click)
+        .on_mouse_down(GpuiMouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            on_click(event, window, cx);
+        })
         .child(label.to_string())
 }
 
@@ -1047,6 +1174,78 @@ struct PickerOverlay {
     display_origin: Point<Pixels>,
     app: gpui::WeakEntity<AutoClickApp>,
     focus_handle: FocusHandle,
+    /// Live assistive-ball position (follows mouse).
+    cursor_x: i32,
+    cursor_y: i32,
+    /// Fixed saved target marker position.
+    target_x: i32,
+    target_y: i32,
+    has_placed: bool,
+    dragging: bool,
+}
+
+impl PickerOverlay {
+    fn new(
+        cx: &mut Context<Self>,
+        display_origin: Point<Pixels>,
+        start_x: i32,
+        start_y: i32,
+        app: gpui::WeakEntity<AutoClickApp>,
+    ) -> Self {
+        Self {
+            display_origin,
+            app,
+            focus_handle: cx.focus_handle(),
+            cursor_x: start_x,
+            cursor_y: start_y,
+            target_x: start_x,
+            target_y: start_y,
+            has_placed: true,
+            dragging: false,
+        }
+    }
+
+    fn global_from_local(&self, pos: Point<Pixels>) -> (i32, i32) {
+        let x = (f32::from(self.display_origin.x) + f32::from(pos.x)).round() as i32;
+        let y = (f32::from(self.display_origin.y) + f32::from(pos.y)).round() as i32;
+        (x, y)
+    }
+
+    fn sync_target_to_app(&mut self, cx: &mut Context<Self>, msg: String) {
+        let x = self.target_x;
+        let y = self.target_y;
+        let _ = self.app.update(cx, |app, cx| {
+            app.config.target_x = x;
+            app.config.target_y = y;
+            app.message = msg;
+            cx.notify();
+        });
+    }
+
+    fn place_target(&mut self, x: i32, y: i32, cx: &mut Context<Self>) {
+        self.cursor_x = x;
+        self.cursor_y = y;
+        self.target_x = x;
+        self.target_y = y;
+        self.has_placed = true;
+        self.sync_target_to_app(
+            cx,
+            format!("Target placed at ({x}, {y}). Press Confirm to use it."),
+        );
+        cx.notify();
+    }
+
+    fn confirm_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // If user never clicked to place, use current cursor position.
+        if !self.has_placed {
+            self.target_x = self.cursor_x;
+            self.target_y = self.cursor_y;
+        }
+        let x = self.target_x;
+        let y = self.target_y;
+        self.sync_target_to_app(cx, format!("Target set to ({x}, {y}). Ready to start."));
+        window.remove_window();
+    }
 }
 
 impl Focusable for PickerOverlay {
@@ -1058,54 +1257,235 @@ impl Focusable for PickerOverlay {
 impl Render for PickerOverlay {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let origin = self.display_origin;
-        let app = self.app.clone();
+        let cursor_x_local = (self.cursor_x as f32 - f32::from(origin.x)).max(0.0);
+        let cursor_y_local = (self.cursor_y as f32 - f32::from(origin.y)).max(0.0);
+        let target_x_local = (self.target_x as f32 - f32::from(origin.x)).max(0.0);
+        let target_y_local = (self.target_y as f32 - f32::from(origin.y)).max(0.0);
+        let cursor_x = self.cursor_x;
+        let cursor_y = self.cursor_y;
+        let target_x = self.target_x;
+        let target_y = self.target_y;
+        let has_placed = self.has_placed;
 
         div()
             .id("picker-overlay")
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(rgba(0x101318aa))
-            .border_2()
-            .border_color(rgb(0x4a90e2))
+            .bg(rgba(0x00000018))
             .cursor_crosshair()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(24.))
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, _| {
-                if event.keystroke.key == "escape" {
-                    window.remove_window();
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => window.remove_window(),
+                    "enter" => this.confirm_and_close(window, cx),
+                    _ => {}
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                let (x, y) = this.global_from_local(event.position);
+                this.cursor_x = x;
+                this.cursor_y = y;
+                if this.dragging {
+                    this.target_x = x;
+                    this.target_y = y;
+                    this.has_placed = true;
+                    this.sync_target_to_app(cx, format!("Target: ({x}, {y}) (dragging)"));
+                } else {
+                    cx.notify();
                 }
             }))
             .on_mouse_down(
                 GpuiMouseButton::Left,
-                move |event: &MouseDownEvent, window, cx| {
-                    // Mouse position is window-local. Add display origin to get global coordinates.
-                    let x = (f32::from(origin.x) + f32::from(event.position.x)).round() as i32;
-                    let y = (f32::from(origin.y) + f32::from(event.position.y)).round() as i32;
-                    let _ = app.update(cx, |app, cx| {
-                        app.config.target_x = x;
-                        app.config.target_y = y;
-                        app.message = format!(
-                            "Target set to ({}, {}).",
-                            app.config.target_x, app.config.target_y
-                        );
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    let (x, y) = this.global_from_local(event.position);
+                    this.dragging = true;
+                    this.place_target(x, y, cx);
+                }),
+            )
+            .on_mouse_up(
+                GpuiMouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    if this.dragging {
+                        this.dragging = false;
+                        let x = this.target_x;
+                        let y = this.target_y;
+                        this.sync_target_to_app(cx, format!("Target placed at ({x}, {y}). Press Confirm to use it."));
                         cx.notify();
-                    });
-                    window.remove_window();
-                },
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                GpuiMouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    if this.dragging {
+                        this.dragging = false;
+                        let x = this.target_x;
+                        let y = this.target_y;
+                        this.sync_target_to_app(cx, format!("Target placed at ({x}, {y}). Press Confirm to use it."));
+                        cx.notify();
+                    }
+                }),
+            )
+            // Crosshair follows the assistive ball (live cursor)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(cursor_x_local - 1.0))
+                    .top(px(0.))
+                    .w(px(2.))
+                    .h(px(5000.))
+                    .bg(rgba(0xffffff24)),
             )
             .child(
                 div()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(8.))
-                    .bg(rgb(0x1a1d21))
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(cursor_y_local - 1.0))
+                    .w(px(6000.))
+                    .h(px(2.))
+                    .bg(rgba(0xffffff24)),
+            )
+            // Assistive ball (moves in real time with mouse)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(cursor_x_local - 16.0))
+                    .top(px(cursor_y_local - 16.0))
+                    .size(px(32.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgba(0xffffffcc))
+                    .bg(rgba(0xffffff12))
+                    .shadow(small_glow()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(cursor_x_local - 3.0))
+                    .top(px(cursor_y_local - 3.0))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(rgba(0xffffffff)),
+            )
+            // Fixed saved target marker (only after placement)
+            .when(has_placed, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(target_x_local - 14.0))
+                        .top(px(target_y_local - 1.0))
+                        .w(px(28.))
+                        .h(px(2.))
+                        .bg(rgba(0xffe08aff)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(target_x_local - 1.0))
+                        .top(px(target_y_local - 14.0))
+                        .w(px(2.))
+                        .h(px(28.))
+                        .bg(rgba(0xffe08aff)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(target_x_local - 10.0))
+                        .top(px(target_y_local - 10.0))
+                        .size(px(20.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(rgba(0xffe08aff))
+                        .bg(rgba(0xffe08a22)),
+                )
+            })
+            // Live coordinate label near assistive ball
+            .child(
+                div()
+                    .absolute()
+                    .left(px(cursor_x_local + 20.0))
+                    .top(px(cursor_y_local + 20.0))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(10.))
+                    .bg(rgba(0x00000099))
                     .border_1()
-                    .border_color(rgb(0x4a90e2))
-                    .text_color(rgb(0xf2f3f5))
-                    .text_size(px(13.))
-                    .child("Click anywhere to set target coordinates. Press Esc to cancel."),
+                    .border_color(rgba(0xffffff33))
+                    .text_color(rgb(0xf5f6f8))
+                    .text_size(px(12.))
+                    .child(format!("X: {}  Y: {}", cursor_x, cursor_y)),
+            )
+            // Instruction / confirm panel
+            .child(
+                div()
+                    .absolute()
+                    .top(px(24.))
+                    .left(px(24.))
+                    .max_w(px(420.))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .rounded(px(14.))
+                    .bg(rgba(0x15181ccc))
+                    .border_1()
+                    .border_color(rgba(0xffffff33))
+                    .shadow(panel_shadow(18., 0x00000088))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .text_color(rgb(0xf3f4f6))
+                            .child("Pick target location"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(0xb8bec7))
+                            .child("Drag the assistive ball to the exact point (live coordinates). Release to place the saved target marker, then Confirm."),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(0xd7dbe0))
+                            .child(format!("Live cursor: ({}, {})", cursor_x, cursor_y)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(if has_placed { rgb(0xffe08a) } else { rgb(0xa8adb5) })
+                            .child(if has_placed {
+                                format!("Saved target: ({}, {})", target_x, target_y)
+                            } else {
+                                "Saved target: not placed yet (Confirm will use current cursor)".to_string()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .mt(px(2.))
+                            .child(action_button_primary(
+                                "Confirm location",
+                                true,
+                                cx.listener(|this, _, window, cx| {
+                                    this.confirm_and_close(window, cx);
+                                }),
+                            ))
+                            .child(action_button(
+                                "Cancel",
+                                rgba(0xffffff10),
+                                rgb(0xe7eaee),
+                                cx.listener(|_, _, window, _| {
+                                    window.remove_window();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(0xa8adb5))
+                            .child("Tip: drag to reposition. Enter confirms, Esc cancels. Use GNOME shortcut for emergency stop while running."),
+                    ),
             )
     }
 }

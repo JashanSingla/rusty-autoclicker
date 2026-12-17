@@ -234,7 +234,59 @@ fn worker_loop(
     let mut done: u32 = 0;
     let mut rng_state = simple_seed();
 
-    // Wait initial interval, then click. This feels safer than immediate surprise click.
+    // Safety countdown before first click.
+    let mut remaining = Duration::from_secs(3);
+    let mut last_tick = Instant::now();
+    loop {
+        if should_stop(&control, &stop_flag) {
+            let _ = mouse.release_all();
+            set_idle_stopped(&status, done, total);
+            return;
+        }
+
+        if is_paused(&control) {
+            if let Ok(mut st) = status.lock() {
+                st.state = RunState::Paused;
+                st.clicks_done = done;
+                st.clicks_total = total;
+                st.next_click_in_secs = Some(remaining.as_secs());
+                st.last_message = "Paused before start.".to_string();
+            }
+            wait_for_resume_or_stop(&control, &stop_flag);
+            if should_stop(&control, &stop_flag) {
+                let _ = mouse.release_all();
+                set_idle_stopped(&status, done, total);
+                return;
+            }
+            last_tick = Instant::now();
+            continue;
+        }
+
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(last_tick);
+        last_tick = now;
+        remaining = remaining.saturating_sub(dt);
+
+        if let Ok(mut st) = status.lock() {
+            st.state = RunState::Running;
+            st.clicks_done = done;
+            st.clicks_total = total;
+            st.next_click_in_secs = Some(remaining.as_secs());
+            st.last_message = format!("Starting in {}s...", remaining.as_secs().max(1));
+        }
+
+        if remaining.is_zero() {
+            break;
+        }
+
+        if wait_for_control_change(&control, &stop_flag, Duration::from_millis(100)) {
+            let _ = mouse.release_all();
+            set_idle_stopped(&status, done, total);
+            return;
+        }
+    }
+
+    // Main loop: wait interval, then click.
     loop {
         if should_stop(&control, &stop_flag) {
             break;

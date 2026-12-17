@@ -39,7 +39,7 @@ fn main() {
                 println!("  --toggle-pause   Toggle pause/resume in running instance");
                 println!("  --stop           Stop clicking in running instance");
                 println!("  --start          Start clicking in running instance");
-                println!("");
+                println!();
                 println!(
                     "GNOME Wayland tip: bind a custom keyboard shortcut to this binary with --toggle-pause / --stop"
                 );
@@ -57,7 +57,7 @@ fn main() {
     }
 
     application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(920.), px(700.)), cx);
+        let bounds = Bounds::centered(None, size(px(940.), px(760.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -66,10 +66,18 @@ fn main() {
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
+                window_min_size: Some(size(px(760.), px(620.))),
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: true,
+                // Use client decorations so we can guarantee visible min/max/close controls
+                // and drag/resize behavior across GNOME Wayland setups.
+                window_decorations: Some(gpui::WindowDecorations::Client),
+                app_id: Some("rusty-autoclicker".to_string()),
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(|cx| AutoClickApp::new(cx));
+                let view = cx.new(AutoClickApp::new);
                 let focus_handle = view.read(cx).focus_handle(cx);
                 window.focus(&focus_handle, cx);
                 // Poll status while the app is open so the UI reflects background worker state.
