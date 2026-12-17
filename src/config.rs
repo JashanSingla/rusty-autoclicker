@@ -9,6 +9,10 @@ pub enum MouseButton {
     Middle,
 }
 
+fn default_false() -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub target_x: i32,
@@ -21,6 +25,10 @@ pub struct AppConfig {
     pub randomize: bool,
     pub random_min_seconds: u64,
     pub random_max_seconds: u64,
+    #[serde(default = "default_false")]
+    pub visual_flash: bool,
+    #[serde(default = "default_false")]
+    pub click_sound: bool,
 }
 
 impl Default for AppConfig {
@@ -36,6 +44,8 @@ impl Default for AppConfig {
             randomize: false,
             random_min_seconds: 180,
             random_max_seconds: 300,
+            visual_flash: false,
+            click_sound: false,
         }
     }
 }

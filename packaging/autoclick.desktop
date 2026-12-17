@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Rusty Autoclicker
+Comment=Native Linux autoclicker (Rust + GPUI + uinput)
+Exec=autoclick
+Terminal=false
+Icon=autoclick
+Categories=Utility;

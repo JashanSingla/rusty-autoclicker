@@ -1,5 +1,6 @@
 mod autoclick;
 mod config;
+mod control;
 mod input;
 mod ui;
 
@@ -9,13 +10,59 @@ use gpui_platform::application;
 use ui::AutoClickApp;
 
 fn main() {
+    let mut args = std::env::args().skip(1);
+    if let Some(cmd) = args.next() {
+        match cmd.as_str() {
+            "--toggle-pause" => {
+                if let Err(e) = control::send_command(control::ControlCommand::TogglePause) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--stop" => {
+                if let Err(e) = control::send_command(control::ControlCommand::Stop) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--start" => {
+                if let Err(e) = control::send_command(control::ControlCommand::Start) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--help" | "-h" => {
+                println!("Rusty Autoclicker");
+                println!("  --toggle-pause   Toggle pause/resume in running instance");
+                println!("  --stop           Stop clicking in running instance");
+                println!("  --start          Start clicking in running instance");
+                println!("");
+                println!(
+                    "GNOME Wayland tip: bind a custom keyboard shortcut to this binary with --toggle-pause / --stop"
+                );
+                println!();
+                println!("Packaging:");
+                println!("  scripts/package-appimage.sh");
+                println!("  scripts/package-deb.sh");
+                return;
+            }
+            _ => {
+                eprintln!("Unknown argument: {cmd}");
+                std::process::exit(2);
+            }
+        }
+    }
+
     application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(760.), px(640.)), cx);
+        let bounds = Bounds::centered(None, size(px(920.), px(700.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("AutoClick".into()),
+                    title: Some("Rusty Autoclicker".into()),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
@@ -43,6 +90,36 @@ fn main() {
                     }
                 })
                 .detach();
+
+                // Local control socket (Wayland-friendly global-shortcut hook):
+                // users can bind a GNOME shortcut to `autoclick --toggle-pause` / `--stop`.
+                match control::start_listener() {
+                    Ok(rx) => {
+                        cx.spawn({
+                            let view = view.downgrade();
+                            async move |cx| {
+                                loop {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(100))
+                                        .await;
+                                    while let Ok(cmd) = rx.try_recv() {
+                                        let ok = view.update(cx, |app, cx| {
+                                            app.handle_control_command(cmd, cx);
+                                        });
+                                        if ok.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                    }
+                }
+
                 view
             },
         )

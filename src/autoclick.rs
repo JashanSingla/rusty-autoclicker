@@ -1,7 +1,8 @@
 use crate::config::AppConfig;
-use crate::input::mouse::{ClickRequest, ScreenSize};
+use crate::input::mouse::{ClickRequest, ScreenLayout};
 use crate::input::uinput::UinputMouse;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,10 +40,12 @@ impl Default for RuntimeStatus {
 struct Control {
     stop: bool,
     pause: bool,
+    wake: Condvar,
 }
 
 pub struct AutoClicker {
     control: Arc<Mutex<Control>>,
+    stop_flag: Arc<AtomicBool>,
     status: Arc<Mutex<RuntimeStatus>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -53,7 +56,9 @@ impl Default for AutoClicker {
             control: Arc::new(Mutex::new(Control {
                 stop: false,
                 pause: false,
+                wake: Condvar::new(),
             })),
+            stop_flag: Arc::new(AtomicBool::new(false)),
             status: Arc::new(Mutex::new(RuntimeStatus::default())),
             worker: None,
         }
@@ -69,7 +74,7 @@ impl AutoClicker {
         matches!(self.status().state, RunState::Running | RunState::Paused)
     }
 
-    pub fn start(&mut self, config: AppConfig, screen: ScreenSize) -> Result<(), String> {
+    pub fn start(&mut self, config: AppConfig, layout: ScreenLayout) -> Result<(), String> {
         self.cleanup_worker();
         if self.is_running() {
             return Err("Autoclicker is already running.".to_string());
@@ -82,10 +87,12 @@ impl AutoClicker {
         };
         let interval = config.interval_total_seconds().max(1);
 
+        self.stop_flag.store(false, Ordering::Relaxed);
         {
             let mut ctl = self.control.lock().map_err(|_| "Control lock poisoned")?;
             ctl.stop = false;
             ctl.pause = false;
+            ctl.wake.notify_all();
         }
         {
             let mut st = self.status.lock().map_err(|_| "Status lock poisoned")?;
@@ -100,10 +107,11 @@ impl AutoClicker {
 
         let control = Arc::clone(&self.control);
         let status = Arc::clone(&self.status);
+        let stop_flag = Arc::clone(&self.stop_flag);
 
         let handle = thread::Builder::new()
             .name("autoclick-worker".to_string())
-            .spawn(move || worker_loop(config, screen, control, status))
+            .spawn(move || worker_loop(config, layout, control, stop_flag, status))
             .map_err(|e| format!("Failed to spawn worker thread: {e}"))?;
 
         self.worker = Some(handle);
@@ -113,6 +121,7 @@ impl AutoClicker {
     pub fn pause(&self) {
         if let Ok(mut ctl) = self.control.lock() {
             ctl.pause = true;
+            ctl.wake.notify_all();
         }
         if let Ok(mut st) = self.status.lock() {
             if st.state == RunState::Running {
@@ -125,6 +134,7 @@ impl AutoClicker {
     pub fn resume(&self) {
         if let Ok(mut ctl) = self.control.lock() {
             ctl.pause = false;
+            ctl.wake.notify_all();
         }
         if let Ok(mut st) = self.status.lock() {
             if st.state == RunState::Paused {
@@ -135,9 +145,11 @@ impl AutoClicker {
     }
 
     pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
         if let Ok(mut ctl) = self.control.lock() {
             ctl.stop = true;
             ctl.pause = false;
+            ctl.wake.notify_all();
         }
         if let Ok(mut st) = self.status.lock() {
             if matches!(st.state, RunState::Running | RunState::Paused) {
@@ -156,15 +168,16 @@ impl AutoClicker {
                 st.last_message = "Stopped.".to_string();
             }
         }
+        self.stop_flag.store(false, Ordering::Relaxed);
     }
 
-    pub fn test_click(&self, config: &AppConfig, screen: ScreenSize) -> Result<(), String> {
-        let mouse = UinputMouse::new(screen.width, screen.height)?;
+    pub fn test_click(&self, config: &AppConfig, layout: ScreenLayout) -> Result<(), String> {
+        let mut mouse = UinputMouse::new(layout.width, layout.height)?;
         mouse.click(&ClickRequest {
             x: config.target_x,
             y: config.target_y,
             button: config.button.clone(),
-            screen,
+            layout,
         })?;
         Ok(())
     }
@@ -184,8 +197,11 @@ impl AutoClicker {
 
 impl Drop for AutoClicker {
     fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
         if let Ok(mut ctl) = self.control.lock() {
             ctl.stop = true;
+            ctl.pause = false;
+            ctl.wake.notify_all();
         }
         self.cleanup_worker();
     }
@@ -193,11 +209,12 @@ impl Drop for AutoClicker {
 
 fn worker_loop(
     config: AppConfig,
-    screen: ScreenSize,
+    layout: ScreenLayout,
     control: Arc<Mutex<Control>>,
+    stop_flag: Arc<AtomicBool>,
     status: Arc<Mutex<RuntimeStatus>>,
 ) {
-    let mouse = match UinputMouse::new(screen.width, screen.height) {
+    let mut mouse = match UinputMouse::new(layout.width, layout.height) {
         Ok(m) => m,
         Err(e) => {
             if let Ok(mut st) = status.lock() {
@@ -219,7 +236,7 @@ fn worker_loop(
 
     // Wait initial interval, then click. This feels safer than immediate surprise click.
     loop {
-        if should_stop(&control) {
+        if should_stop(&control, &stop_flag) {
             break;
         }
 
@@ -227,9 +244,10 @@ fn worker_loop(
             Duration::from_secs(next_interval_seconds(&config, &mut rng_state).max(1));
         let mut last_tick = Instant::now();
 
-        // Countdown loop (pause-aware).
+        // Countdown loop (pause-aware, interruptible).
         loop {
-            if should_stop(&control) {
+            if should_stop(&control, &stop_flag) {
+                let _ = mouse.release_all();
                 set_idle_stopped(&status, done, total);
                 return;
             }
@@ -242,7 +260,13 @@ fn worker_loop(
                     st.next_click_in_secs = Some(remaining.as_secs());
                     st.last_message = "Paused.".to_string();
                 }
-                thread::sleep(Duration::from_millis(100));
+                wait_for_resume_or_stop(&control, &stop_flag);
+                if should_stop(&control, &stop_flag) {
+                    let _ = mouse.release_all();
+                    set_idle_stopped(&status, done, total);
+                    return;
+                }
+                // Resume with remaining countdown preserved (no immediate click).
                 last_tick = Instant::now();
                 continue;
             }
@@ -261,15 +285,42 @@ fn worker_loop(
             }
 
             if remaining.is_zero() {
+                // Timer elapsed: click is due now. Only dispatch when not paused/stopped.
+                if is_paused(&control) {
+                    if let Ok(mut st) = status.lock() {
+                        st.state = RunState::Paused;
+                        st.clicks_done = done;
+                        st.clicks_total = total;
+                        st.next_click_in_secs = Some(0);
+                        st.last_message = "Paused.".to_string();
+                    }
+                    wait_for_resume_or_stop(&control, &stop_flag);
+                    if should_stop(&control, &stop_flag) {
+                        let _ = mouse.release_all();
+                        set_idle_stopped(&status, done, total);
+                        return;
+                    }
+                    // On resume from a boundary pause, start a fresh interval (no accidental immediate click).
+                    remaining =
+                        Duration::from_secs(next_interval_seconds(&config, &mut rng_state).max(1));
+                    last_tick = Instant::now();
+                    continue;
+                }
                 break;
             }
-            thread::sleep(Duration::from_millis(100));
+
+            if wait_for_control_change(&control, &stop_flag, Duration::from_millis(100)) {
+                let _ = mouse.release_all();
+                set_idle_stopped(&status, done, total);
+                return;
+            }
         }
 
-        if should_stop(&control) {
+        if should_stop(&control, &stop_flag) {
             break;
         }
         if is_paused(&control) {
+            // Defensive: pause won a race before dispatch. Restart interval on next loop.
             continue;
         }
 
@@ -277,9 +328,9 @@ fn worker_loop(
             x: config.target_x,
             y: config.target_y,
             button: config.button.clone(),
-            screen,
+            layout,
         };
-        match mouse.click(&req) {
+        match mouse.click_interruptible(&req, Some(&stop_flag)) {
             Ok(()) => {
                 done = done.saturating_add(1);
                 if let Ok(mut st) = status.lock() {
@@ -289,6 +340,11 @@ fn worker_loop(
                 }
             }
             Err(e) => {
+                if e == "Stopped." || should_stop(&control, &stop_flag) {
+                    let _ = mouse.release_all();
+                    set_idle_stopped(&status, done, total);
+                    return;
+                }
                 if let Ok(mut st) = status.lock() {
                     st.state = RunState::Error(e.clone());
                     st.last_message = e;
@@ -296,11 +352,13 @@ fn worker_loop(
                     st.clicks_done = done;
                     st.clicks_total = total;
                 }
+                let _ = mouse.release_all();
                 return;
             }
         }
 
         if total > 0 && done >= total {
+            let _ = mouse.release_all();
             if let Ok(mut st) = status.lock() {
                 st.state = RunState::Idle;
                 st.clicks_done = done;
@@ -312,6 +370,7 @@ fn worker_loop(
         }
     }
 
+    let _ = mouse.release_all();
     set_idle_stopped(&status, done, total);
 }
 
@@ -325,12 +384,56 @@ fn set_idle_stopped(status: &Arc<Mutex<RuntimeStatus>>, done: u32, total: u32) {
     }
 }
 
-fn should_stop(control: &Arc<Mutex<Control>>) -> bool {
-    control.lock().map(|c| c.stop).unwrap_or(true)
+fn should_stop(control: &Arc<Mutex<Control>>, stop_flag: &Arc<AtomicBool>) -> bool {
+    stop_flag.load(Ordering::Relaxed) || control.lock().map(|c| c.stop).unwrap_or(true)
 }
 
 fn is_paused(control: &Arc<Mutex<Control>>) -> bool {
     control.lock().map(|c| c.pause).unwrap_or(false)
+}
+
+fn wait_for_control_change(
+    control: &Arc<Mutex<Control>>,
+    stop_flag: &Arc<AtomicBool>,
+    timeout: Duration,
+) -> bool {
+    let guard = match control.lock() {
+        Ok(g) => g,
+        Err(_) => return true,
+    };
+    if guard.stop || stop_flag.load(Ordering::Relaxed) {
+        return true;
+    }
+    // Condvar is inside the mutex-protected struct; borrow it before wait to satisfy borrow rules.
+    let wake: *const Condvar = &guard.wake as *const Condvar;
+    // SAFETY: Condvar lives inside Arc<Mutex<Control>> and is not moved or dropped while we hold Arc.
+    let wake = unsafe { &*wake };
+    let result = wake.wait_timeout_while(guard, timeout, |c| {
+        !c.stop && !c.pause && !stop_flag.load(Ordering::Relaxed)
+    });
+    match result {
+        Ok((guard, _)) => guard.stop || stop_flag.load(Ordering::Relaxed),
+        Err(poisoned) => {
+            let (guard, _) = poisoned.into_inner();
+            guard.stop || stop_flag.load(Ordering::Relaxed)
+        }
+    }
+}
+
+fn wait_for_resume_or_stop(control: &Arc<Mutex<Control>>, stop_flag: &Arc<AtomicBool>) {
+    let mut guard = match control.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    while guard.pause && !guard.stop && !stop_flag.load(Ordering::Relaxed) {
+        let wake: *const Condvar = &guard.wake as *const Condvar;
+        // SAFETY: Condvar lives inside Arc<Mutex<Control>> and is not moved or dropped while we hold Arc.
+        let wake = unsafe { &*wake };
+        guard = match wake.wait(guard) {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+    }
 }
 
 fn next_interval_seconds(config: &AppConfig, rng_state: &mut u64) -> u64 {

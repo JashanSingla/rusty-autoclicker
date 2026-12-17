@@ -1,9 +1,22 @@
 [package]
 name = "autoclick"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A native Linux autoclicker built with Rust, GPUI, and the kernel uinput interface"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/JashanSingla/rusty-autoclicker"
+
+[package.metadata.deb]
+maintainer = "Jashan <janusingla3007@gmail.com>"
+section = "utils"
+priority = "optional"
+depends = "$auto"
+assets = [
+  ["target/release/autoclick", "usr/bin/autoclick", "755"],
+  ["README.md", "usr/share/doc/autoclick/README.md", "644"],
+  ["packaging/autoclick.desktop", "usr/share/applications/autoclick.desktop", "644"],
+]
 
 [dependencies]
 gpui = "0.3.0"

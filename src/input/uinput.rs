@@ -6,8 +6,10 @@ use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Event types
 const EV_SYN: u16 = 0x00;
@@ -21,7 +23,6 @@ const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
 
 const BUS_USB: u16 = 0x03;
-const INPUT_PROP_DIRECT: libc::c_ulong = 0x01;
 
 const UINPUT_MAX_NAME_SIZE: usize = 80;
 
@@ -29,7 +30,6 @@ const UINPUT_MAX_NAME_SIZE: usize = 80;
 const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564; // _IOW('U', 100, int)
 const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565; // _IOW('U', 101, int)
 const UI_SET_ABSBIT: libc::c_ulong = 0x4004_5567; // _IOW('U', 103, int)
-const UI_SET_PROPBIT: libc::c_ulong = 0x4004_556e; // _IOW('U', 110, int)
 const UI_DEV_CREATE: libc::c_ulong = 0x5501; // _IO('U', 1)
 const UI_DEV_DESTROY: libc::c_ulong = 0x5502; // _IO('U', 2)
 const UI_DEV_SETUP: libc::c_ulong = 0x405c_5503; // _IOW('U', 3, struct uinput_setup)
@@ -84,6 +84,7 @@ struct InputEvent {
 
 pub struct UinputMouse {
     fd: std::fs::File,
+    pressed_button: Option<u16>,
 }
 
 impl UinputMouse {
@@ -116,8 +117,7 @@ impl UinputMouse {
             ioctl_simple(fd, UI_SET_EVBIT, EV_SYN as libc::c_ulong)
                 .map_err(|e| format!("UI_SET_EVBIT EV_SYN failed: {e}"))?;
 
-            // Mark as a direct pointer-like absolute device. This matters on some libinput stacks.
-            let _ = ioctl_simple(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+            // Intentionally do not set INPUT_PROP_DIRECT/POINTER: we want a generic absolute pointer mapped to desktop coords.
 
             let mut setup = UinputSetup {
                 id: InputId {
@@ -184,12 +184,23 @@ impl UinputMouse {
         // Give the kernel/input stack time to create the device.
         thread::sleep(Duration::from_millis(300));
 
-        Ok(Self { fd: file })
+        Ok(Self {
+            fd: file,
+            pressed_button: None,
+        })
     }
 
-    pub fn click(&self, req: &ClickRequest) -> Result<(), String> {
-        let x = req.x.clamp(0, (req.screen.width - 1).max(0));
-        let y = req.y.clamp(0, (req.screen.height - 1).max(0));
+    pub fn click(&mut self, req: &ClickRequest) -> Result<(), String> {
+        self.click_interruptible(req, None)
+    }
+
+    pub fn click_interruptible(
+        &mut self,
+        req: &ClickRequest,
+        stop: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), String> {
+        let (dx, dy) = req.layout.to_device_coords(req.x, req.y);
+        let (x, y) = req.layout.clamp_device_coords(dx, dy);
         let btn = match req.button {
             MouseButton::Left => BTN_LEFT,
             MouseButton::Right => BTN_RIGHT,
@@ -199,15 +210,45 @@ impl UinputMouse {
         self.emit(EV_ABS, ABS_X, x)?;
         self.emit(EV_ABS, ABS_Y, y)?;
         self.emit(EV_SYN, SYN_REPORT, 0)?;
-        thread::sleep(Duration::from_millis(20));
+        if interruptible_sleep(Duration::from_millis(20), stop) {
+            let _ = self.release_all();
+            return Err("Stopped.".to_string());
+        }
 
+        self.pressed_button = Some(btn);
         self.emit(EV_KEY, btn, 1)?;
         self.emit(EV_SYN, SYN_REPORT, 0)?;
-        thread::sleep(Duration::from_millis(35));
+        if interruptible_sleep(Duration::from_millis(35), stop) {
+            let _ = self.release_all();
+            return Err("Stopped.".to_string());
+        }
 
         self.emit(EV_KEY, btn, 0)?;
+        self.pressed_button = None;
         self.emit(EV_SYN, SYN_REPORT, 0)?;
-        thread::sleep(Duration::from_millis(20));
+        if interruptible_sleep(Duration::from_millis(20), stop) {
+            let _ = self.release_all();
+            return Err("Stopped.".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn release_all(&mut self) -> Result<(), String> {
+        // Release any tracked pressed button first.
+        self.release_pressed()?;
+        // Also send defensive releases for common buttons.
+        for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+            self.emit(EV_KEY, btn, 0)?;
+        }
+        self.emit(EV_SYN, SYN_REPORT, 0)?;
+        Ok(())
+    }
+
+    fn release_pressed(&mut self) -> Result<(), String> {
+        if let Some(btn) = self.pressed_button.take() {
+            self.emit(EV_KEY, btn, 0)?;
+            self.emit(EV_SYN, SYN_REPORT, 0)?;
+        }
         Ok(())
     }
 
@@ -243,11 +284,31 @@ impl UinputMouse {
 
 impl Drop for UinputMouse {
     fn drop(&mut self) {
+        // Ensure we don't leave a stuck button if we're interrupted mid-click.
+        let _ = self.release_all();
         unsafe {
             let _ = ioctl_simple(self.fd.as_raw_fd(), UI_DEV_DESTROY, 0);
         }
         // small delay helps some compositors clean up device
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn interruptible_sleep(duration: Duration, stop: Option<&Arc<AtomicBool>>) -> bool {
+    let start = Instant::now();
+    loop {
+        if let Some(stop) = stop {
+            if stop.load(Ordering::Relaxed) {
+                return true;
+            }
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= duration {
+            return false;
+        }
+        let remaining = duration - elapsed;
+        // Short poll interval so Stop feels immediate.
+        thread::sleep(std::cmp::min(remaining, Duration::from_millis(5)));
     }
 }
 
